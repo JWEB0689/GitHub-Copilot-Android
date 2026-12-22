@@ -47,6 +47,8 @@ data class ModelOption(
 data class BridgeHealth(
     val ok: Boolean,
     val authenticated: Boolean = false,
+    val login: String? = null,
+    val statusMessage: String? = null,
     val allowAllTools: Boolean = false,
     val defaultModel: String? = null,
     val error: String? = null

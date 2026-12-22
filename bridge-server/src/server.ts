@@ -1,13 +1,15 @@
 import "dotenv/config";
 import crypto from "node:crypto";
+import os from "node:os";
 import express, { type Request, type Response, type NextFunction } from "express";
 import cors from "cors";
 import {
   CopilotClient,
+  RuntimeConnection,
   approveAll,
   type CopilotSession,
   type SessionEvent,
-} from "@github/copilot-sdk";
+} from "@microsoft/copilot-sdk";
 
 const HOST = process.env.HOST ?? "0.0.0.0";
 const PORT = Number(process.env.PORT ?? "8787");
@@ -29,9 +31,18 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: "2mb" }));
 
-const client = new CopilotClient();
+const COPILOT_CLI_PATH = process.env.COPILOT_CLI_PATH?.trim() || undefined;
+const client = new CopilotClient({
+  mode: "coding-agent",
+  runtime: RuntimeConnection.forSpawnedStdio(COPILOT_CLI_PATH ? { path: COPILOT_CLI_PATH } : undefined),
+});
 let clientReady = false;
+let startPromise: Promise<void> | null = null;
 const sessions = new Map<string, ManagedSession>();
+
+function paramString(value: string | string[] | undefined): string {
+  return Array.isArray(value) ? (value[0] ?? "") : (value ?? "");
+}
 
 function requireAuth(req: Request, res: Response, next: NextFunction): void {
   if (!BRIDGE_API_KEY) {
@@ -54,8 +65,21 @@ function sendSse(res: Response, event: string, data: unknown): void {
 
 async function ensureClientStarted(): Promise<void> {
   if (clientReady) return;
-  await client.start();
-  clientReady = true;
+  if (!startPromise) {
+    startPromise = client
+      .start()
+      .then(() => {
+        clientReady = true;
+      })
+      .catch((err) => {
+        clientReady = false;
+        throw err;
+      })
+      .finally(() => {
+        startPromise = null;
+      });
+  }
+  await startPromise;
 }
 
 async function getOrCreateSession(opts: {
@@ -65,15 +89,20 @@ async function getOrCreateSession(opts: {
   title?: string;
 }): Promise<ManagedSession> {
   await ensureClientStarted();
+  const requestedModel = opts.model?.trim() || DEFAULT_MODEL;
+
   if (opts.sessionId && sessions.has(opts.sessionId)) {
     const existing = sessions.get(opts.sessionId)!;
+    if (requestedModel && existing.model !== requestedModel) {
+      await existing.sdkSession.setModel(requestedModel);
+      existing.model = requestedModel;
+    }
     existing.updatedAt = Date.now();
     return existing;
   }
 
-  const model = opts.model?.trim() || DEFAULT_MODEL;
   const sessionConfig: Record<string, unknown> = {
-    model,
+    model: requestedModel,
     streaming: true,
     // onPermissionRequest is required by the Copilot SDK for every session.
     // Restrict tools by default unless BRIDGE_ALLOW_ALL_TOOLS=true is explicitly set.
@@ -86,13 +115,15 @@ async function getOrCreateSession(opts: {
     sessionConfig.availableTools = [];
   }
 
-  const sdkSession = await client.createSession(sessionConfig as Parameters<CopilotClient["createSession"]>[0]);
+  const sdkSession = await client.createSession(
+    sessionConfig as Parameters<CopilotClient["createSession"]>[0],
+  );
   const id = opts.sessionId || crypto.randomUUID();
   const now = Date.now();
   const managed: ManagedSession = {
     id,
     title: opts.title?.trim() || "New conversation",
-    model,
+    model: requestedModel,
     repoContext: opts.repoContext,
     createdAt: now,
     updatedAt: now,
@@ -102,14 +133,31 @@ async function getOrCreateSession(opts: {
   return managed;
 }
 
+function listLocalIpv4Addresses(): string[] {
+  const interfaces = os.networkInterfaces();
+  const addrs: string[] = [];
+  for (const entries of Object.values(interfaces)) {
+    if (!entries) continue;
+    for (const entry of entries) {
+      if (entry.family === "IPv4" && !entry.internal) {
+        addrs.push(entry.address);
+      }
+    }
+  }
+  return addrs;
+}
+
 app.get("/health", async (_req, res) => {
   try {
     await ensureClientStarted();
     const authStatus = await client.getAuthStatus();
     res.json({
       ok: true,
-      sdk: "@github/copilot-sdk",
+      sdk: "@microsoft/copilot-sdk",
       authenticated: authStatus.isAuthenticated,
+      login: authStatus.login ?? null,
+      authType: authStatus.authType ?? null,
+      statusMessage: authStatus.statusMessage ?? null,
       allowAllTools: ALLOW_ALL_TOOLS,
       defaultModel: DEFAULT_MODEL,
       activeSessions: sessions.size,
@@ -156,7 +204,7 @@ app.post("/api/sessions", requireAuth, async (req, res) => {
 });
 
 app.delete("/api/sessions/:id", requireAuth, async (req, res) => {
-  const id = req.params.id;
+  const id = paramString(req.params.id);
   const managed = sessions.get(id);
   if (!managed) {
     res.status(404).json({ error: "Session not found" });
@@ -172,7 +220,8 @@ app.delete("/api/sessions/:id", requireAuth, async (req, res) => {
 });
 
 app.post("/api/sessions/:id/abort", requireAuth, async (req, res) => {
-  const managed = sessions.get(req.params.id);
+  const id = paramString(req.params.id);
+  const managed = sessions.get(id);
   if (!managed) {
     res.status(404).json({ error: "Session not found" });
     return;
@@ -201,7 +250,7 @@ app.post("/api/sessions/:id/chat", requireAuth, async (req, res) => {
   let managed: ManagedSession;
   try {
     managed = await getOrCreateSession({
-      sessionId: req.params.id,
+      sessionId: paramString(req.params.id),
       model,
       repoContext,
       title: prompt.trim().slice(0, 48),
@@ -237,6 +286,7 @@ app.post("/api/sessions/:id/chat", requireAuth, async (req, res) => {
   }
 
   let closed = false;
+  let receivedDelta = false;
   const finish = () => {
     if (closed) return;
     closed = true;
@@ -249,9 +299,24 @@ app.post("/api/sessions/:id/chat", requireAuth, async (req, res) => {
     const data = (event as { data?: Record<string, unknown> }).data ?? {};
 
     switch (event.type) {
-      case "assistant.message_delta":
-        sendSse(res, "delta", { text: String(data.deltaContent ?? "") });
+      case "assistant.message_delta": {
+        const text = String(data.deltaContent ?? "");
+        if (text.length > 0) {
+          receivedDelta = true;
+          sendSse(res, "delta", { text });
+        }
         break;
+      }
+      case "assistant.message": {
+        // Fallback if runtime sends complete message without streaming deltas
+        if (!receivedDelta) {
+          const content = String(data.content ?? "");
+          if (content.length > 0) {
+            sendSse(res, "delta", { text: content });
+          }
+        }
+        break;
+      }
       case "tool.execution_start":
         sendSse(res, "tool_start", {
           toolCallId: data.toolCallId ?? crypto.randomUUID(),
@@ -298,6 +363,10 @@ app.post("/api/sessions/:id/chat", requireAuth, async (req, res) => {
 
 const server = app.listen(PORT, HOST, () => {
   console.log(`Copilot Android Bridge listening on http://${HOST}:${PORT}`);
+  console.log(`  Android Emulator URL: http://10.0.2.2:${PORT}`);
+  for (const ip of listLocalIpv4Addresses()) {
+    console.log(`  LAN / Tailscale URL:  http://${ip}:${PORT}`);
+  }
   console.log(`Tool auto-approval (BRIDGE_ALLOW_ALL_TOOLS): ${ALLOW_ALL_TOOLS}`);
   console.log(`Bearer auth enabled: ${Boolean(BRIDGE_API_KEY)}`);
 });

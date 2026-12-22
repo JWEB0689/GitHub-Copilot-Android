@@ -7,18 +7,30 @@ import androidx.security.crypto.MasterKey
 
 class SecurePreferences(context: Context) {
 
-    private val prefs: SharedPreferences = run {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
+    private val prefs: SharedPreferences = createEncryptedPrefs(context.applicationContext)
 
-        EncryptedSharedPreferences.create(
-            context,
-            "copilot_secure_prefs",
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-        )
+    private fun createEncryptedPrefs(appContext: Context): SharedPreferences {
+        fun build(): SharedPreferences {
+            val masterKey = MasterKey.Builder(appContext)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+
+            return EncryptedSharedPreferences.create(
+                appContext,
+                PREFS_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        }
+
+        return runCatching { build() }.getOrElse {
+            // Recover cleanly if Android Keystore key was invalidated after backup/restore
+            appContext.deleteSharedPreferences(PREFS_NAME)
+            runCatching { build() }.getOrElse {
+                appContext.getSharedPreferences("${PREFS_NAME}_fallback", Context.MODE_PRIVATE)
+            }
+        }
     }
 
     var bridgeUrl: String
@@ -39,6 +51,7 @@ class SecurePreferences(context: Context) {
 
     companion object {
         const val DEFAULT_BRIDGE_URL = "http://10.0.2.2:8787"
+        private const val PREFS_NAME = "copilot_secure_prefs"
         private const val KEY_BRIDGE_URL = "bridge_url"
         private const val KEY_API_KEY = "api_key"
         private const val KEY_DEFAULT_MODEL = "default_model"

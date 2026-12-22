@@ -1,6 +1,6 @@
 # GitHub Copilot Android (Desktop-Style Agent App)
 
-A Kotlin + Jetpack Compose (Material 3) Android app modeled after the GitHub Copilot desktop experience, paired with a lightweight Node.js/TypeScript **Copilot SDK Bridge Server** using the official `@github/copilot-sdk`.
+A Kotlin + Jetpack Compose (Material 3) Android app modeled after the GitHub Copilot desktop experience, paired with a lightweight Node.js/TypeScript **Copilot SDK Bridge Server** using the official `@microsoft/copilot-sdk` (v2).
 
 ## Why a Bridge Server?
 
@@ -10,12 +10,12 @@ This project matches the official architecture by running the real Copilot SDK i
 
 ## Project Structure
 
-- `bridge-server/` — TypeScript/Express bridge using `@github/copilot-sdk` (`CopilotClient`, `createSession`, `listModels`, `getAuthStatus`, `session.send`, `session.abort`).
+- `bridge-server/` — TypeScript/Express bridge using `@microsoft/copilot-sdk` (`CopilotClient`, `RuntimeConnection`, `createSession`, `setModel`, `listModels`, `getAuthStatus`, `session.send`, `session.abort`).
 - `android-app/` — Gradle Kotlin DSL Android project (API 26+, Jetpack Compose, Material 3, OkHttp SSE, `EncryptedSharedPreferences`).
 
 ## 1. Run the Bridge Server
 
-Prerequisites: Node.js 20.19+ (or 22.12+), authenticated GitHub Copilot CLI (`copilot auth login`) or a token in `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`.
+Prerequisites: Node.js 20.19+ (or 22.12+), authenticated GitHub Copilot CLI (`copilot login`) or a fine-grained PAT in `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`.
 
 ```bash
 cd bridge-server

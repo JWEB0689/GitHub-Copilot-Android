@@ -3,6 +3,7 @@ package com.weber.copilot.data.remote
 import com.weber.copilot.data.model.BridgeHealth
 import com.weber.copilot.data.model.ModelOption
 import com.weber.copilot.data.model.SnippetAttachment
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -62,11 +63,15 @@ class CopilotBridgeClient {
                 BridgeHealth(
                     ok = json.optBoolean("ok", false),
                     authenticated = json.optBoolean("authenticated", false),
+                    login = json.optString("login").takeIf { it.isNotBlank() && it != "null" },
+                    statusMessage = json.optString("statusMessage").takeIf { it.isNotBlank() && it != "null" },
                     allowAllTools = json.optBoolean("allowAllTools", false),
-                    defaultModel = json.optString("defaultModel").takeIf { it.isNotBlank() },
-                    error = json.optString("error").takeIf { it.isNotBlank() }
+                    defaultModel = json.optString("defaultModel").takeIf { it.isNotBlank() && it != "null" },
+                    error = json.optString("error").takeIf { it.isNotBlank() && it != "null" }
                 )
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             BridgeHealth(ok = false, error = e.message ?: "Connection failed")
         }
@@ -136,90 +141,96 @@ class CopilotBridgeClient {
         attachments: List<SnippetAttachment>,
         onEvent: (StreamEvent) -> Unit
     ) = withContext(Dispatchers.IO) {
-        val attachmentsArray = JSONArray().apply {
-            attachments.forEach { att ->
-                put(JSONObject().put("name", att.name).put("content", att.content))
+        try {
+            val attachmentsArray = JSONArray().apply {
+                attachments.forEach { att ->
+                    put(JSONObject().put("name", att.name).put("content", att.content))
+                }
             }
-        }
-        val payload = JSONObject().apply {
-            put("prompt", prompt)
-            put("model", model)
-            if (!repoContext.isNullOrBlank()) put("repoContext", repoContext)
-            if (attachments.isNotEmpty()) put("attachments", attachmentsArray)
-        }
-
-        val request = Request.Builder()
-            .url("${baseUrl.trimEnd('/')}/api/sessions/$sessionId/chat")
-            .withAuth(apiKey)
-            .header("Accept", "text/event-stream")
-            .post(payload.toString().toRequestBody(jsonMediaType))
-            .build()
-
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                val errBody = response.body?.string().orEmpty()
-                onEvent(StreamEvent.Error("HTTP ${response.code}: ${errBody.ifBlank { response.message }}"))
-                return@withContext
+            val payload = JSONObject().apply {
+                put("prompt", prompt)
+                put("model", model)
+                if (!repoContext.isNullOrBlank()) put("repoContext", repoContext)
+                if (attachments.isNotEmpty()) put("attachments", attachmentsArray)
             }
 
-            val stream = response.body?.byteStream() ?: run {
-                onEvent(StreamEvent.Error("Empty response stream"))
-                return@withContext
-            }
+            val request = Request.Builder()
+                .url("${baseUrl.trimEnd('/')}/api/sessions/$sessionId/chat")
+                .withAuth(apiKey)
+                .header("Accept", "text/event-stream")
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .build()
 
-            BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
-                var eventName = "message"
-                val dataBuilder = StringBuilder()
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    val errBody = response.body?.string().orEmpty()
+                    onEvent(StreamEvent.Error("HTTP ${response.code}: ${errBody.ifBlank { response.message }}"))
+                    return@withContext
+                }
 
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    when {
-                        line.startsWith("event:") -> eventName = line.removePrefix("event:").trim()
-                        line.startsWith("data:") -> {
-                            if (dataBuilder.isNotEmpty()) dataBuilder.append('\n')
-                            dataBuilder.append(line.removePrefix("data:").trim())
-                        }
-                        line.isEmpty() -> {
-                            if (dataBuilder.isNotEmpty()) {
-                                dispatchSse(eventName, dataBuilder.toString(), onEvent)
-                                dataBuilder.clear()
-                                eventName = "message"
+                val stream = response.body?.byteStream() ?: run {
+                    onEvent(StreamEvent.Error("Empty response stream"))
+                    return@withContext
+                }
+
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
+                    var eventName = "message"
+                    val dataBuilder = StringBuilder()
+
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        when {
+                            line.startsWith("event:") -> eventName = line.removePrefix("event:").trim()
+                            line.startsWith("data:") -> {
+                                if (dataBuilder.isNotEmpty()) dataBuilder.append('\n')
+                                dataBuilder.append(line.removePrefix("data:").trim())
+                            }
+                            line.isEmpty() -> {
+                                if (dataBuilder.isNotEmpty()) {
+                                    parseSseEvent(eventName, dataBuilder.toString())?.let(onEvent)
+                                    dataBuilder.clear()
+                                    eventName = "message"
+                                }
                             }
                         }
                     }
+                    if (dataBuilder.isNotEmpty()) {
+                        parseSseEvent(eventName, dataBuilder.toString())?.let(onEvent)
+                    }
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            onEvent(StreamEvent.Error(e.message ?: "Connection to bridge failed"))
         }
     }
 
-    private fun dispatchSse(event: String, raw: String, onEvent: (StreamEvent) -> Unit) {
-        val json = runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
-        when (event) {
-            "start" -> onEvent(
-                StreamEvent.Start(
+    companion object {
+        fun parseSseEvent(event: String, raw: String): StreamEvent? {
+            val json = runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
+            return when (event) {
+                "start" -> StreamEvent.Start(
                     sessionId = json.optString("sessionId"),
                     model = json.optString("model")
                 )
-            )
-            "delta" -> onEvent(StreamEvent.Delta(json.optString("text")))
-            "tool_start" -> onEvent(
-                StreamEvent.ToolStart(
+                "delta" -> StreamEvent.Delta(json.optString("text"))
+                "tool_start" -> StreamEvent.ToolStart(
                     toolCallId = json.optString("toolCallId"),
                     toolName = json.optString("toolName", "tool"),
                     argsJson = json.opt("arguments")?.toString()?.takeIf { it != "null" }
                 )
-            )
-            "tool_complete" -> onEvent(
-                StreamEvent.ToolComplete(
+                "tool_complete" -> StreamEvent.ToolComplete(
                     toolCallId = json.optString("toolCallId"),
                     toolName = json.optString("toolName", "tool"),
                     success = json.optBoolean("success", true),
-                    error = json.optString("error").takeIf { it.isNotBlank() }
+                    error = json.optString("error").takeIf { it.isNotBlank() && it != "null" }
                 )
-            )
-            "task_complete" -> onEvent(StreamEvent.TaskComplete(json.optString("summary")))
-            "error" -> onEvent(StreamEvent.Error(json.optString("message", "Stream error")))
-            "done" -> onEvent(StreamEvent.Done(json.optBoolean("aborted", false)))
+                "task_complete" -> StreamEvent.TaskComplete(json.optString("summary"))
+                "error" -> StreamEvent.Error(json.optString("message", "Stream error"))
+                "done" -> StreamEvent.Done(json.optBoolean("aborted", false))
+                else -> null
+            }
         }
     }
 }

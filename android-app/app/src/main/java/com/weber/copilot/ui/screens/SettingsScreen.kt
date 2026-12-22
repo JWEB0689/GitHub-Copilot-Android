@@ -12,6 +12,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -20,11 +21,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,13 +50,24 @@ fun SettingsScreen(
     state: CopilotUiState,
     onSave: (bridgeUrl: String, apiKey: String) -> Unit,
     onTestConnection: () -> Unit,
+    onClearBanner: () -> Unit = {},
     onBack: () -> Unit
 ) {
     var bridgeUrl by remember(state.bridgeUrl) { mutableStateOf(state.bridgeUrl) }
     var apiKey by remember(state.apiKey) { mutableStateOf(state.apiKey) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(state.statusBanner) {
+        val msg = state.statusBanner
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            onClearBanner()
+        }
+    }
 
     Scaffold(
         containerColor = GhCanvas,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = GhSurface),
@@ -103,6 +118,17 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth()
             )
 
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AssistChip(
+                    onClick = { bridgeUrl = "http://10.0.2.2:8787" },
+                    label = { Text("Emulator") }
+                )
+                AssistChip(
+                    onClick = { bridgeUrl = "http://127.0.0.1:8787" },
+                    label = { Text("Localhost") }
+                )
+            }
+
             OutlinedTextField(
                 value = apiKey,
                 onValueChange = { apiKey = it },
@@ -140,8 +166,13 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.titleSmall
                         )
                         if (health.ok) {
+                            val authLabel = when {
+                                health.authenticated && !health.login.isNullOrBlank() -> "Authenticated as @${health.login}"
+                                health.authenticated -> "Authenticated"
+                                else -> "Not signed in — run `copilot login` on bridge host"
+                            }
                             Text(
-                                text = "GitHub Auth: ${if (health.authenticated) "Authenticated" else "Not signed in"}",
+                                text = "GitHub Auth: $authLabel",
                                 style = MaterialTheme.typography.bodySmall
                             )
                             Text(

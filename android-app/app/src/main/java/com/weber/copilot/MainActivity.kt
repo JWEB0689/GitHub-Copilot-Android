@@ -47,6 +47,7 @@ class MainActivity : ComponentActivity() {
                             state = state,
                             onSave = { url, key -> viewModel.saveSettings(url, key) },
                             onTestConnection = viewModel::refreshBridgeStatus,
+                            onClearBanner = viewModel::clearStatusBanner,
                             onBack = { navController.popBackStack() }
                         )
                     }
